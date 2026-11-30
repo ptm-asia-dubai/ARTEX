@@ -483,6 +483,11 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
+  const company = q.get("company");
+  if (company) {
+    const companyID = Number(company);
+    list = list.filter((finding) => mockFindingCompanyID(finding) === companyID);
+  }
   return list;
 }
 
@@ -494,6 +499,16 @@ function mockFindingMatchesQuery(finding: (typeof mockFindings)[number], query: 
       .toLowerCase()
       .includes(needle),
   );
+}
+
+// mockFindingCompanyID resolves the company that owns a finding through its first linked asset
+// (the backend resolves ownership via the asset → company join on the same tables).
+function mockFindingCompanyID(finding: (typeof mockFindings)[number]): number | undefined {
+  for (const ref of finding.assets ?? []) {
+    const asset = mockAssets.find((candidate) => String(candidate.id) === ref.id);
+    if (asset?.company_id !== undefined) return asset.company_id;
+  }
+  return undefined;
 }
 
 // ── "By asset" view ────────────────────────────────────────────────────────────
@@ -806,6 +821,102 @@ function mockScopeRows(
     rows.push(row);
   }
   return { rows, invalid, skipped };
+}
+
+// mockSeedCompanyAssets turns a company's scope rules into a small set of demo assets so a
+// company created in the UI immediately shows populated data across the prototype (assets,
+// task linking, findings asset tree). Mirrors what a discovery engine would have found.
+function mockSeedCompanyAssets(company: Company): Asset[] {
+  const created: Asset[] = [];
+  const nextAssetID = () => mockAssets.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+  const lastSeen = new Date().toISOString();
+  const exists = (predicate: (asset: Asset) => boolean) => {
+    if (mockAssets.some(predicate) || created.some(predicate)) return true;
+    return false;
+  };
+
+  for (const row of company.scope ?? []) {
+    if (row.kind === "domain" && row.domain) {
+      const domain = row.domain;
+      if (!exists((a) => a.type === "root_domain" && a.root_domain === domain)) {
+        created.push({
+          id: nextAssetID(),
+          type: "root_domain",
+          company_id: company.id,
+          task_ids: [],
+          domain,
+          root_domain: domain,
+          record_type: "A",
+          record_value: [],
+          last_seen: lastSeen,
+        });
+      }
+      const host = `www.${domain}`;
+      if (!exists((a) => a.type === "subdomain" && a.domain === host)) {
+        created.push({
+          id: nextAssetID(),
+          type: "subdomain",
+          company_id: company.id,
+          task_ids: [],
+          domain: host,
+          root_domain: domain,
+          record_type: "A",
+          record_value: [],
+          last_seen: lastSeen,
+        });
+      }
+      if (!exists((a) => a.type === "app" && a.url === `https://${host}`)) {
+        created.push({
+          id: nextAssetID(),
+          type: "app",
+          company_id: company.id,
+          task_ids: [],
+          url: `https://${host}`,
+          app_name: `${company.name} portal`,
+          category: "corp",
+          status_code: 200,
+          content_length: 24000,
+          page_title: company.name,
+          technologies: [],
+          last_seen: lastSeen,
+        });
+      }
+    } else if (row.kind === "ip" && row.net) {
+      const ip = row.net.split("/")[0];
+      if (exists((a) => a.type === "ip" && a.ip === ip)) continue;
+      created.push({
+        id: nextAssetID(),
+        type: "ip",
+        company_id: company.id,
+        task_ids: [],
+        ip,
+        c_segment: `${ip.split(".").slice(0, 3).join(".")}.0`,
+        open_ports: [{ port: 443, service: "https" }],
+        last_seen: lastSeen,
+      });
+    } else if (row.kind === "cidr" && row.net) {
+      const base = row.net.split("/")[0];
+      const octets = base.split(".");
+      const ip = `${octets.slice(0, 3).join(".")}.10`;
+      if (exists((a) => a.type === "ip" && a.ip === ip)) continue;
+      created.push({
+        id: nextAssetID(),
+        type: "ip",
+        company_id: company.id,
+        task_ids: [],
+        ip,
+        c_segment: `${octets.slice(0, 3).join(".")}.0`,
+        open_ports: [{ port: 443, service: "https" }],
+        last_seen: lastSeen,
+      });
+    }
+  }
+  mockAssets.push(...created);
+  return created;
+}
+
+function mockCompanyAssetCount(companyID: number): number {
+  return mockAssets.filter((asset) => asset.company_id === companyID).length;
 }
 
 function mockProfileResolution(profileID: number | undefined, source: TaskLLMResolution["source"]): TaskLLMResolution {
@@ -1177,7 +1288,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── tasks ──
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
-    return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };
+    // The active company narrows the task list to tasks linked to that company.
+    const company = q.get("company");
+    const visible = company ? mockTasks.filter((item) => item.company_ids?.includes(Number(company))) : mockTasks;
+    return { tasks: visible.map(publicMockTask), active: mockActiveTask };
   }
   if (path === "/tasks" && m === "POST") {
     let suffix = 1;
@@ -1652,10 +1766,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/assets" && m === "GET") {
     const type = q.get("type") ?? "";
     const taskID = q.get("task_id");
+    const companyID = q.get("company_id");
     const numericTaskID = taskID ? mockTaskAssetID(taskID) : undefined;
     const dsl = q.get("dsl") ?? "";
     const list = mockAssets.filter((asset) => {
       if (type && asset.type !== type) return false;
+      if (companyID && asset.company_id !== Number(companyID)) return false;
       if (taskID && (numericTaskID === undefined || !asset.task_ids.includes(numericTaskID))) return false;
       return !dsl || mockAssetMatchesDSL(asset, dsl);
     });
@@ -1666,9 +1782,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/assets" && m === "DELETE") {
     const ids = new Set(Array.isArray(b.ids) ? b.ids.map(Number) : []);
+    const companyID = q.get("company_id");
     let deleted = 0;
     for (let index = mockAssets.length - 1; index >= 0; index--) {
       if (!ids.has(mockAssets[index].id)) continue;
+      if (companyID && mockAssets[index].company_id !== Number(companyID)) continue;
       mockAssets.splice(index, 1);
       deleted++;
     }
@@ -1832,7 +1950,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── companies ──
-  if (path === "/companies" && m === "GET") return structuredClone(mockCompanies);
+  if (path === "/companies" && m === "GET") {
+    return structuredClone(mockCompanies).map((company) => ({
+      ...company,
+      asset_count: mockCompanyAssetCount(company.id),
+    }));
+  }
   if (path === "/companies" && m === "POST") {
     const name = String(b.name ?? "").trim();
     if (!name) throw new Error("company name cannot be empty");
@@ -1843,6 +1966,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const scopeResult = mockScopeRows(id, b.scope);
     const company: Company = { id, name, asset_count: 0, scope: scopeResult.rows };
     mockCompanies.push(company);
+    // Demo nicety: give the new company a small discovery seed from its scope
+    // rules so every page of the prototype has something to show right away.
+    company.asset_count = mockSeedCompanyAssets(company).length;
     return {
       id,
       created: true,
@@ -1883,10 +2009,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── exploration ──
   if (path === "/exploration/frontier") return D.frontier;
   if (path === "/exploration/findings/stats") {
-    const vulnclasses = Array.from(new Set(mockFindings.map((f) => f.vulnclass))).sort();
+    // The active company narrows every stat card, matching the backend's company scope.
+    const company = q.get("company");
+    const scoped = company ? mockFindings.filter((f) => mockFindingCompanyID(f) === Number(company)) : mockFindings;
+    const vulnclasses = Array.from(new Set(scoped.map((f) => f.vulnclass))).sort();
     // "By task" dropdown: tasks with findings + description + count (mock task ids are strings, used directly as ids).
     const taskMap = new Map<string, { name: string; description: string; count: number }>();
-    for (const f of mockFindings) {
+    for (const f of scoped) {
       if (!f.task_id) continue;
       const owner = mockTasks.find((candidate) => candidate.id === f.task_id);
       const cur = taskMap.get(f.task_id) ?? {
@@ -1899,14 +2028,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     const tasks = Array.from(taskMap, ([id, v]) => ({ id, name: v.name, description: v.description, count: v.count }));
     return {
-      total: mockFindings.length,
-      pending: mockFindings.filter((f) => f.status === "pending").length,
-      submitted: mockFindings.filter((f) => (f.report_state ?? "none") === "submitted").length,
-      accepted: mockFindings.filter((f) => f.report_state === "accepted").length,
-      critical: mockFindings.filter((f) => f.severity === "critical").length,
-      high: mockFindings.filter((f) => f.severity === "high").length,
-      medium: mockFindings.filter((f) => f.severity === "medium").length,
-      low: mockFindings.filter((f) => f.severity === "low").length,
+      total: scoped.length,
+      pending: scoped.filter((f) => f.status === "pending").length,
+      submitted: scoped.filter((f) => (f.report_state ?? "none") === "submitted").length,
+      accepted: scoped.filter((f) => f.report_state === "accepted").length,
+      critical: scoped.filter((f) => f.severity === "critical").length,
+      high: scoped.filter((f) => f.severity === "high").length,
+      medium: scoped.filter((f) => f.severity === "medium").length,
+      low: scoped.filter((f) => f.severity === "low").length,
       vulnclasses,
       tasks,
     };
