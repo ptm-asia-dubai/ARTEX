@@ -1,0 +1,9 @@
+# Static mock demo: frontend-only Next.js export, no backend.
+# Overrides the site-level build settings (`make all` / `private`), which
+# don't exist in this repo.
+[build]
+  command = "cd web && npm ci --no-audit --no-fund && NEXT_PUBLIC_MOCK=1 npm run build:static"
+  publish = "web/out"
+
+[build.environment]
+  NODE_VERSION = "24"
